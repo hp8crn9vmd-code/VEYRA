@@ -1,0 +1,72 @@
+name: One-time myproject to VEYRA migration
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: veyra-repository-migration
+  cancel-in-progress: false
+jobs:
+  migrate:
+    if: github.repository == 'hp8crn9vmd-code/VEYRA' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: repository-migration
+    env:
+      GH_TOKEN: ${{ secrets.VEYRA_MIGRATION_TOKEN }}
+      SOURCE: hp8crn9vmd-code/myproject
+      DEST: hp8crn9vmd-code/VEYRA
+    steps:
+      - name: Mirror Git history, branches and tags and migrate releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || { echo 'Missing environment secret VEYRA_MIGRATION_TOKEN'; exit 1; }
+          gh auth setup-git --hostname github.com
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          src="https://github.com/$SOURCE.git"
+          dst="https://github.com/$DEST.git"
+          git clone --mirror "$src" "$work/source.git"
+          cd "$work/source.git"
+          git fsck --full
+          git for-each-ref --format='%(objectname)%09%(refname)' refs/heads refs/tags | sort > "$work/source-refs"
+          git ls-remote --refs "$dst" 'refs/heads/*' 'refs/tags/*' | sort > "$work/dest-refs"
+          if ! cmp -s "$work/source-refs" "$work/dest-refs"; then
+            printf '%s\trefs/heads/main\n' "$GITHUB_SHA" > "$work/expected-dest"
+            cmp "$work/expected-dest" "$work/dest-refs" || { echo 'Destination changed; stopping without overwriting unexpected branches or tags.'; exit 1; }
+            git push --atomic --force-with-lease="refs/heads/main:$GITHUB_SHA" "$dst" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+          fi
+          git ls-remote --refs "$dst" 'refs/heads/*' 'refs/tags/*' | sort > "$work/dest-refs"
+          cmp "$work/source-refs" "$work/dest-refs"
+          echo "Verified identical Git branch and tag object IDs:"
+          wc -l "$work/source-refs"
+          gh api --paginate --slurp "repos/$SOURCE/releases?per_page=100" > "$work/releases.json"
+          jq -c '.[][]' "$work/releases.json" > "$work/releases.ndjson"
+          count=0
+          while IFS= read -r release; do
+            tag="$(jq -r '.tag_name' <<< "$release")"
+            title="$(jq -r '.name // .tag_name' <<< "$release")"
+            mkdir -p "$work/assets-$count" "$work/check-$count"
+            jq -r '.body // ""' <<< "$release" > "$work/notes-$count"
+            assets="$(jq '.assets | length' <<< "$release")"
+            if (( assets > 0 )); then
+              gh release download "$tag" --repo "$SOURCE" --pattern '*' --dir "$work/assets-$count"
+            fi
+            if ! gh release view "$tag" --repo "$DEST" >/dev/null 2>&1; then
+              flags=(--verify-tag --title "$title" --notes-file "$work/notes-$count" --latest=false)
+              if [[ "$(jq -r '.prerelease' <<< "$release")" == true ]]; then flags+=(--prerelease); fi
+              if [[ "$(jq -r '.draft' <<< "$release")" == true ]]; then flags+=(--draft); fi
+              files=()
+              while IFS= read -r -d '' f; do files+=("$f"); done < <(find "$work/assets-$count" -maxdepth 1 -type f -print0)
+              gh release create "$tag" --repo "$DEST" "${flags[@]}" "${files[@]}"
+            fi
+            if (( assets > 0 )); then
+              gh release download "$tag" --repo "$DEST" --pattern '*' --dir "$work/check-$count"
+              diff -qr "$work/assets-$count" "$work/check-$count"
+            fi
+            actual="$(gh release view "$tag" --repo "$DEST" --json assets --jq '.assets | length')"
+            test "$actual" = "$assets"
+            count=$((count + 1))
+          done < "$work/releases.ndjson"
+          echo "Verified $count releases and their asset contents."
